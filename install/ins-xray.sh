@@ -78,10 +78,28 @@ chmod +x /root/.acme.sh/acme.sh
 
 [ -n "$domain" ] || { echo "[ERR] /etc/xray/domain kosong."; exit 1; }
 
+# Kredensial Cloudflare (DNS-01) untuk wildcard. Urutan sumber:
+#   1) env CF_KEY/CF_EMAIL   2) /etc/xray/cf.creds   3) SAVED_CF_* di acme account.conf
+# Tanpa kredensial -> cert APEX ONLY (subdomain akan kena hostname mismatch).
+if [ -z "${CF_KEY:-}" ] && [ -s /etc/xray/cf.creds ]; then
+  set -a; . /etc/xray/cf.creds; set +a
+fi
+if [ -z "${CF_KEY:-}" ] && [ -s /root/.acme.sh/account.conf ]; then
+  _k=$(grep -oE "^SAVED_CF_Key='[^']+'" /root/.acme.sh/account.conf | cut -d"'" -f2)
+  _e=$(grep -oE "^SAVED_CF_Email='[^']+'" /root/.acme.sh/account.conf | cut -d"'" -f2)
+  [ -n "$_k" ] && CF_KEY="$_k"
+  [ -n "$_e" ] && CF_EMAIL="$_e"
+fi
+
 # Simpan kredensial CF permanen supaya cron renewal dapat renew wildcard
 if [ -n "${CF_KEY:-}" ]; then
   grep -q "^SAVED_CF_Key=" /root/.acme.sh/account.conf 2>/dev/null || echo "SAVED_CF_Key='${CF_KEY}'" >> /root/.acme.sh/account.conf
+  if [ -n "${CF_EMAIL:-}" ]; then
+    grep -q "^SAVED_CF_Email=" /root/.acme.sh/account.conf 2>/dev/null || echo "SAVED_CF_Email='${CF_EMAIL}'" >> /root/.acme.sh/account.conf
+  fi
   chmod 600 /root/.acme.sh/account.conf 2>/dev/null || true
+else
+  echo "[WARN] CF_KEY kosong -> cert APEX ONLY, subdomain wildcard akan gagal TLS."
 fi
 
 # Jangan re-issue bila cert masih valid > 30 hari (hindari rate-limit + timpa cert sehat)
@@ -95,6 +113,7 @@ if [ "$NEED_ISSUE" = "1" ]; then
   ISSUED=0
   if [ -n "${CF_KEY:-}" ]; then
     export CF_Key="${CF_KEY}"
+    [ -n "${CF_EMAIL:-}" ] && export CF_Email="${CF_EMAIL}"
     if /root/.acme.sh/acme.sh --issue --dns dns_cf --keylength ec-256 --force \
          -d "$domain" -d "*.$domain"; then
       ISSUED=1
@@ -111,16 +130,14 @@ fi
   --fullchainpath /etc/xray/xray.crt --keypath /etc/xray/xray.key --ecc \
   --reloadcmd "cat /etc/xray/xray.key /etc/xray/xray.crt > /etc/haproxy/hap.pem && chmod 600 /etc/haproxy/hap.pem && systemctl restart haproxy 2>/dev/null; systemctl restart xray 2>/dev/null; true"
 
-# nginx renew ssl (cron 3-harian): renew + rebuild hap.pem + reload service
+# renew ssl (cron 3-harian). Wildcard pakai DNS-01 -> nginx TIDAK perlu distop.
 echo -n '#!/bin/bash
-/etc/init.d/nginx stop
 "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh" &> /root/renew_ssl.log
 cat /etc/xray/xray.key /etc/xray/xray.crt > /etc/haproxy/hap.pem 2>/dev/null
 chmod 600 /etc/haproxy/hap.pem 2>/dev/null
-/etc/init.d/nginx start
-systemctl restart haproxy 2>/dev/null
+systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null
 systemctl restart xray 2>/dev/null
-/etc/init.d/nginx status
+systemctl reload haproxy 2>/dev/null || systemctl restart haproxy 2>/dev/null
 ' > /usr/local/bin/ssl_renew.sh
 chmod +x /usr/local/bin/ssl_renew.sh
 if ! grep -q 'ssl_renew.sh' /var/spool/cron/crontabs/root;then (crontab -l;echo "15 03 */3 * * /usr/local/bin/ssl_renew.sh") | crontab;fi
